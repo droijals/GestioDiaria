@@ -309,6 +309,9 @@
           </div>
 
           <div class="flex items-center gap-1.5">
+            <button onclick="syncGCalendars(true)" id="btn-sync-gcal" class="text-xs font-semibold text-zinc-300 hover:text-orange-400 bg-[#111111] border border-[#2c2c2c] p-1.5 rounded-lg transition active:scale-95" title="Sincronitzar calendaris de Google">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+            </button>
             <button onclick="openGCalModal()" class="text-xs font-semibold text-zinc-300 hover:text-white bg-[#111111] border border-[#2c2c2c] px-2.5 py-1.5 rounded-lg transition" title="Configurar calendaris de Google">
               GCalendar
             </button>
@@ -377,11 +380,11 @@
       <p id="modal-alarm-time" class="text-sm text-orange-400 font-semibold mb-6">Alarma de les 07:00h</p>
       <div class="flex gap-3">
         <button onclick="snoozeAlarm()" class="flex-1 py-3 rounded-xl bg-[#262626] hover:bg-[#333] text-zinc-200 font-semibold text-sm transition active:scale-95">
-          +5 min
+      <div class="flex gap-2.5">
+        <button onclick="syncGCalendars(true)" class="flex-1 py-2.5 rounded-xl bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/30 text-orange-400 font-semibold text-sm transition active:scale-95">
+          Sincronitzar ara
         </button>
-        <button onclick="stopAlarmModal()" class="flex-1 py-3 rounded-xl bg-gradient-to-r from-orange-500 to-red-600 text-white font-bold text-sm transition active:scale-95">
-          Aturar
-        </button>
+        <button onclick="closeGCalModal()" class="flex-1 py-2.5 rounded-xl bg-[#262626] text-zinc-200 font-semibold text-sm">Tancar</button>
       </div>
     </div>
   </div>
@@ -971,6 +974,167 @@
     }
 
     // ==================== WIDGET 3: TASQUES / CITES ====================
+    let isSyncingGCal = false;
+
+    async function fetchIcsText(url) {
+      const proxies = [
+        url,
+        `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
+        `https://corsproxy.io/?${encodeURIComponent(url)}`
+      ];
+      let lastError = null;
+      for (const endpoint of proxies) {
+        try {
+          const res = await fetch(endpoint, { cache: 'no-store' });
+          if (res.ok) {
+            const text = await res.text();
+            if (text && text.includes('BEGIN:VCALENDAR')) return text;
+          }
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      throw lastError || new Error('No s\'ha pogut descarregar el calendari (.ics).');
+    }
+
+    function parseIcsDateToLocal(rawValue) {
+      if (!rawValue) return null;
+      const val = rawValue.trim();
+      // Format de dia complet: YYYYMMDD
+      if (/^\d{8}$/.test(val)) {
+        const y = Number(val.slice(0, 4));
+        const m = Number(val.slice(4, 6)) - 1;
+        const d = Number(val.slice(6, 8));
+        return { date: new Date(y, m, d), allDay: true };
+      }
+      // Format data i hora: YYYYMMDDTHHMMSS(Z)?
+      const match = val.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/);
+      if (!match) return null;
+      const [, y, m, d, hh, mm, ss, isUtc] = match;
+      if (isUtc === 'Z') {
+        return { date: new Date(Date.UTC(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm), Number(ss))), allDay: false };
+      }
+      return { date: new Date(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm), Number(ss)), allDay: false };
+    }
+
+    function parseTodayEventsFromIcs(icsText, calendarName) {
+      // Desplegar línies llargues (RFC 5545 line folding)
+      const unfolded = icsText.replace(/\r?\n[ \t]/g, '');
+      const lines = unfolded.split(/\r?\n/);
+      const today = new Date();
+      const todayY = today.getFullYear();
+      const todayM = today.getMonth();
+      const todayD = today.getDate();
+
+      const events = [];
+      let inEvent = false;
+      let current = null;
+
+      for (const line of lines) {
+        if (line === 'BEGIN:VEVENT') {
+          inEvent = true;
+          current = { uid: '', summary: '', description: '', location: '', dtstart: null, dtend: null };
+          continue;
+        }
+        if (line === 'END:VEVENT') {
+          if (inEvent && current && current.dtstart) {
+            const s = current.dtstart.date;
+            const isSameDay = s.getFullYear() === todayY && s.getMonth() === todayM && s.getDate() === todayD;
+            if (isSameDay) {
+              const hh = String(s.getHours()).padStart(2, '0');
+              const mm = String(s.getMinutes()).padStart(2, '0');
+              const timeStr = current.dtstart.allDay ? '00:00' : `${hh}:${mm}`;
+              const cleanDesc = [calendarName, current.location, current.description].filter(Boolean).join(' · ').slice(0, 120);
+              events.push({
+                id: 'gcal_' + (current.uid || `${calendarName}_${timeStr}_${current.summary}`).replace(/[^a-zA-Z0-9_-]/g, ''),
+                title: current.summary || 'Cita sense títol',
+                time: timeStr,
+                type: 'cita',
+                notes: cleanDesc,
+                done: false,
+                fromGCal: true
+              });
+            }
+          }
+          inEvent = false;
+          current = null;
+          continue;
+        }
+        if (!inEvent || !current) continue;
+
+        const sepIdx = line.indexOf(':');
+        if (sepIdx === -1) continue;
+        const propPart = line.slice(0, sepIdx);
+        const valPart = line.slice(sepIdx + 1)
+          .replace(/\\n/g, ' ')
+          .replace(/\\,/g, ',')
+          .replace(/\\;/g, ';')
+          .replace(/\\\\/g, '\\');
+        const propName = propPart.split(';')[0].toUpperCase();
+
+        if (propName === 'UID') current.uid = valPart;
+        else if (propName === 'SUMMARY') current.summary = valPart;
+        else if (propName === 'DESCRIPTION') current.description = valPart;
+        else if (propName === 'LOCATION') current.location = valPart;
+        else if (propName === 'DTSTART') current.dtstart = parseIcsDateToLocal(valPart);
+        else if (propName === 'DTEND') current.dtend = parseIcsDateToLocal(valPart);
+      }
+
+      return events;
+    }
+
+    async function syncGCalendars(showFeedback = false) {
+      const urls = state.tasks.gcalUrls || [];
+      if (urls.length === 0) {
+        if (showFeedback) showToast('No tens cap calendari de Google configurat.', 'orange');
+        return;
+      }
+      if (isSyncingGCal) return;
+      isSyncingGCal = true;
+
+      const syncBtn = document.getElementById('btn-sync-gcal');
+      if (syncBtn) syncBtn.classList.add('animate-spin', 'text-orange-400');
+
+      const allFetchedEvents = [];
+      let failedCount = 0;
+
+      for (const cal of urls) {
+        try {
+          const icsText = await fetchIcsText(cal.url);
+          const evs = parseTodayEventsFromIcs(icsText, cal.name || 'GCalendar');
+          allFetchedEvents.push(...evs);
+        } catch (err) {
+          failedCount++;
+          console.warn(`Error sincronitzant "${cal.name}":`, err);
+        }
+      }
+
+      // Conservar tasques locals i estat "done" de les cites ja existents
+      const localItems = state.tasks.items.filter(t => !t.fromGCal);
+      const prevDoneMap = new Map(state.tasks.items.filter(t => t.fromGCal).map(t => [t.id, t.done]));
+      const mergedGCalItems = allFetchedEvents.map(ev => ({
+        ...ev,
+        done: prevDoneMap.get(ev.id) || false
+      }));
+
+      state.tasks.items = [...localItems, ...mergedGCalItems];
+      saveState();
+      renderTasks();
+
+      if (syncBtn) syncBtn.classList.remove('animate-spin', 'text-orange-400');
+      isSyncingGCal = false;
+
+      if (showFeedback) {
+        if (failedCount > 0 && allFetchedEvents.length === 0) {
+          showToast('No s\'ha pogut llegir el calendari. Verifica que l\'enllaç secret .ics sigui correcte.', 'red');
+        } else if (failedCount > 0) {
+          showToast(`Sincronitzat amb ${allFetchedEvents.length} cites (${failedCount} error/s).`, 'orange');
+        } else {
+          showToast(`Sincronitzat! ${allFetchedEvents.length} cita${allFetchedEvents.length === 1 ? '' : 'es'} per avui.`, 'orange');
+        }
+      }
+    }
+
     function renderTasks() {
       const list = document.getElementById('tasks-list');
       const items = [...state.tasks.items].sort((a, b) => (a.time || '').localeCompare(b.time || ''));
@@ -1161,7 +1325,8 @@
       saveState();
       renderGCalList();
       renderTasks();
-      showToast('Calendari afegit correctament.');
+      showToast('Calendari afegit. Sincronitzant cites...');
+      syncGCalendars(true);
     }
 
     function deleteGCalendar(id) {
@@ -1280,6 +1445,7 @@
       renderTasks();
       renderHabits();
       updateClockAndChecks();
+      syncGCalendars(false);
       setInterval(updateClockAndChecks, 1000);
     });
   </script>
