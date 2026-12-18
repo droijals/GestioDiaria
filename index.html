@@ -380,11 +380,11 @@
       <p id="modal-alarm-time" class="text-sm text-orange-400 font-semibold mb-6">Alarma de les 07:00h</p>
       <div class="flex gap-3">
         <button onclick="snoozeAlarm()" class="flex-1 py-3 rounded-xl bg-[#262626] hover:bg-[#333] text-zinc-200 font-semibold text-sm transition active:scale-95">
-      <div class="flex gap-2.5">
-        <button onclick="syncGCalendars(true)" class="flex-1 py-2.5 rounded-xl bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/30 text-orange-400 font-semibold text-sm transition active:scale-95">
-          Sincronitzar ara
+          Posposar 5m
         </button>
-        <button onclick="closeGCalModal()" class="flex-1 py-2.5 rounded-xl bg-[#262626] text-zinc-200 font-semibold text-sm">Tancar</button>
+        <button onclick="stopAlarmModal()" class="flex-1 py-3 rounded-xl bg-gradient-to-r from-orange-500 to-red-600 text-white font-bold text-sm transition active:scale-95">
+          Aturar
+        </button>
       </div>
     </div>
   </div>
@@ -456,7 +456,12 @@
         </button>
       </div>
 
-      <button onclick="closeGCalModal()" class="w-full py-2.5 rounded-xl bg-[#262626] text-zinc-200 font-semibold text-sm">Tancar</button>
+      <div class="flex gap-2.5">
+        <button onclick="syncGCalendars(true)" class="flex-1 py-2.5 rounded-xl bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/30 text-orange-400 font-semibold text-sm transition active:scale-95">
+          Sincronitzar ara
+        </button>
+        <button onclick="closeGCalModal()" class="flex-1 py-2.5 rounded-xl bg-[#262626] text-zinc-200 font-semibold text-sm">Tancar</button>
+      </div>
     </div>
   </div>
 
@@ -978,9 +983,10 @@
 
     async function fetchIcsText(url) {
       const proxies = [
-        url,
         `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-        `https://corsproxy.io/?${encodeURIComponent(url)}`
+        `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
+        `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
+        url
       ];
       let lastError = null;
       for (const endpoint of proxies) {
@@ -1000,14 +1006,12 @@
     function parseIcsDateToLocal(rawValue) {
       if (!rawValue) return null;
       const val = rawValue.trim();
-      // Format de dia complet: YYYYMMDD
       if (/^\d{8}$/.test(val)) {
         const y = Number(val.slice(0, 4));
         const m = Number(val.slice(4, 6)) - 1;
         const d = Number(val.slice(6, 8));
-        return { date: new Date(y, m, d), allDay: true };
+        return { date: new Date(y, m, d, 0, 0, 0), allDay: true };
       }
-      // Format data i hora: YYYYMMDDTHHMMSS(Z)?
       const match = val.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/);
       if (!match) return null;
       const [, y, m, d, hh, mm, ss, isUtc] = match;
@@ -1017,14 +1021,58 @@
       return { date: new Date(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm), Number(ss)), allDay: false };
     }
 
+    function eventMatchesToday(current) {
+      const now = new Date();
+      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
+      const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      const s = current.dtstart.date;
+      const e = current.dtend ? current.dtend.date : new Date(s.getTime() + (current.dtstart.allDay ? 86400000 : 3600000));
+
+      // Coincidència directa o esdeveniment de diversos dies
+      if (s <= todayEnd && e > todayStart) return true;
+
+      // Suport bàsic per a esdeveniments recurrents (RRULE)
+      if (!current.rrule || s > todayEnd) return false;
+      const rrule = {};
+      current.rrule.split(';').forEach(pair => {
+        const [k, v] = pair.split('=');
+        if (k && v) rrule[k.toUpperCase()] = v.toUpperCase();
+      });
+
+      if (rrule.UNTIL) {
+        const untilObj = parseIcsDateToLocal(rrule.UNTIL);
+        if (untilObj && untilObj.date < todayStart) return false;
+      }
+
+      const freq = rrule.FREQ;
+      const interval = parseInt(rrule.INTERVAL || '1', 10);
+      const startDay = new Date(s.getFullYear(), s.getMonth(), s.getDate());
+      const diffDays = Math.round((todayStart - startDay) / 86400000);
+      if (diffDays < 0) return false;
+
+      if (freq === 'DAILY') return diffDays % interval === 0;
+      if (freq === 'WEEKLY') {
+        const dayMap = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+        const todayCode = dayMap[now.getDay()];
+        const byDays = rrule.BYDAY ? rrule.BYDAY.split(',') : [dayMap[s.getDay()]];
+        if (!byDays.includes(todayCode)) return false;
+        const diffWeeks = Math.floor(diffDays / 7);
+        return diffWeeks % interval === 0;
+      }
+      if (freq === 'MONTHLY') {
+        const diffMonths = (now.getFullYear() - s.getFullYear()) * 12 + (now.getMonth() - s.getMonth());
+        return diffMonths % interval === 0 && now.getDate() === s.getDate();
+      }
+      if (freq === 'YEARLY') {
+        const diffYears = now.getFullYear() - s.getFullYear();
+        return diffYears % interval === 0 && now.getMonth() === s.getMonth() && now.getDate() === s.getDate();
+      }
+      return false;
+    }
+
     function parseTodayEventsFromIcs(icsText, calendarName) {
-      // Desplegar línies llargues (RFC 5545 line folding)
       const unfolded = icsText.replace(/\r?\n[ \t]/g, '');
       const lines = unfolded.split(/\r?\n/);
-      const today = new Date();
-      const todayY = today.getFullYear();
-      const todayM = today.getMonth();
-      const todayD = today.getDate();
 
       const events = [];
       let inEvent = false;
@@ -1033,28 +1081,25 @@
       for (const line of lines) {
         if (line === 'BEGIN:VEVENT') {
           inEvent = true;
-          current = { uid: '', summary: '', description: '', location: '', dtstart: null, dtend: null };
+          current = { uid: '', summary: '', description: '', location: '', dtstart: null, dtend: null, rrule: '' };
           continue;
         }
         if (line === 'END:VEVENT') {
-          if (inEvent && current && current.dtstart) {
+          if (inEvent && current && current.dtstart && eventMatchesToday(current)) {
             const s = current.dtstart.date;
-            const isSameDay = s.getFullYear() === todayY && s.getMonth() === todayM && s.getDate() === todayD;
-            if (isSameDay) {
-              const hh = String(s.getHours()).padStart(2, '0');
-              const mm = String(s.getMinutes()).padStart(2, '0');
-              const timeStr = current.dtstart.allDay ? '00:00' : `${hh}:${mm}`;
-              const cleanDesc = [calendarName, current.location, current.description].filter(Boolean).join(' · ').slice(0, 120);
-              events.push({
-                id: 'gcal_' + (current.uid || `${calendarName}_${timeStr}_${current.summary}`).replace(/[^a-zA-Z0-9_-]/g, ''),
-                title: current.summary || 'Cita sense títol',
-                time: timeStr,
-                type: 'cita',
-                notes: cleanDesc,
-                done: false,
-                fromGCal: true
-              });
-            }
+            const hh = String(s.getHours()).padStart(2, '0');
+            const mm = String(s.getMinutes()).padStart(2, '0');
+            const timeStr = current.dtstart.allDay ? '00:00' : `${hh}:${mm}`;
+            const cleanDesc = [calendarName, current.location, current.description].filter(Boolean).join(' · ').slice(0, 120);
+            events.push({
+              id: 'gcal_' + (current.uid || `${calendarName}_${timeStr}_${current.summary}`).replace(/[^a-zA-Z0-9_-]/g, ''),
+              title: current.summary || 'Cita sense títol',
+              time: timeStr,
+              type: 'cita',
+              notes: cleanDesc,
+              done: false,
+              fromGCal: true
+            });
           }
           inEvent = false;
           current = null;
@@ -1078,6 +1123,7 @@
         else if (propName === 'LOCATION') current.location = valPart;
         else if (propName === 'DTSTART') current.dtstart = parseIcsDateToLocal(valPart);
         else if (propName === 'DTEND') current.dtend = parseIcsDateToLocal(valPart);
+        else if (propName === 'RRULE') current.rrule = valPart;
       }
 
       return events;
