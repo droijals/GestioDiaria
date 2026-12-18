@@ -686,11 +686,24 @@
             ? [{ id: 'gc_1', name: 'Calendari principal', url: mergedTasks.gcalUrl }]
             : [];
         }
+        const habitTranslations = {
+          'Ejercicio Físico (caminar, pesas o bici)': 'Exercici físic (caminar, peses o bici)',
+          'Leer antes de dormir': 'Llegir abans de dormir',
+          'Móvil fuera a las 22:00h': 'Mòbil fora a les 22:00h',
+          'Planear mañana': 'Planificar demà'
+        };
+        const mergedHabits = { ...DEFAULT_STATE.habits, ...(parsed.habits || {}) };
+        if (Array.isArray(mergedHabits.items)) {
+          mergedHabits.items = mergedHabits.items.map(h => ({
+            ...h,
+            name: habitTranslations[h.name] || h.name
+          }));
+        }
         return {
           alarm: { ...DEFAULT_STATE.alarm, ...(parsed.alarm || {}) },
           hydration: { ...DEFAULT_STATE.hydration, ...(parsed.hydration || {}) },
           tasks: mergedTasks,
-          habits: { ...DEFAULT_STATE.habits, ...(parsed.habits || {}) }
+          habits: mergedHabits
         };
       } catch (e) {
         return JSON.parse(JSON.stringify(DEFAULT_STATE));
